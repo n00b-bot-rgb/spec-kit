@@ -21,6 +21,7 @@ from tests.test_github_workflows import (
     REPOSITORY_OWNED_DRAFT_PR_EXEMPTION,
     WORKFLOWS_DIR,
     _agentic_workflow,
+    _assert_submission_prompt,
     _community_submission_agent_run,
     _safe_output_config,
     _workflow_step,
@@ -75,18 +76,7 @@ def test_step_submission_form_and_compiled_workflow_contract():
         "validation-passed", "validation-failed", "needs-info",
     ]
     assert REPOSITORY_OWNED_DRAFT_PR_EXEMPTION in " ".join(text.split())
-    assert "{{#runtime-import .github/workflows/add-community-workflow-step.md}}" in compiled_text
-    conclusion = compiled["jobs"]["conclusion"]
-    step = source["jobs"]["conclusion"]["pre-steps"][0]
-    assert _workflow_step(conclusion["steps"], step["name"]) == step
-    assert step["if"] == (
-        "needs.safe_outputs.result == 'success' && "
-        "needs.safe_outputs.outputs.created_pr_number != ''"
-    )
-    assert conclusion["permissions"]["issues"] == "write"
-    assert compiled["jobs"]["safe_outputs"]["outputs"]["created_pr_number"] == (
-        "${{ steps.process_safe_outputs.outputs.created_pr_number }}"
-    )
+    _assert_submission_prompt("add-community-workflow-step", compiled_text, compiled)
 
 
 @pytest.mark.parametrize("kind", ["source", "compiled"])
@@ -113,7 +103,7 @@ def test_tagged_license_rest_endpoint_is_reachable_through_enabled_tools():
     assert "web-fetch" in source["tools"]
     agent_run = _community_submission_agent_run("workflow-step")
     assert "--allow-url=https://api.github.com" in agent_run
-    assert "--allow-tool web_fetch" in agent_run
+    assert "--allow-tool web-fetch" in agent_run
     match = re.search(r'\\"network\\":(\{.*?\}),\\"apiProxy\\"', agent_run)
     assert match is not None
     network = json.loads(match[1].replace(r'\"', '"'))

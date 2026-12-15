@@ -1,6 +1,7 @@
 ---
 description: "Process community bundle submission issues - validate, add to catalog, and open a PR for maintainer review"
 emoji: "📦"
+model-routing: false
 
 on:
   issues:
@@ -42,6 +43,7 @@ checkout:
 safe-outputs:
   noop:
     report-as-issue: false
+    max: 1
   threat-detection:
     continue-on-error: false
   create-pull-request:
@@ -60,17 +62,21 @@ safe-outputs:
   add-comment:
     max: 2
   add-labels:
-    allowed: [bundle-submission, validation-passed, validation-failed, needs-info]
+    allowed: [bundle-submission, validation-failed, needs-info]
     max: 3
     issue-intent: false
   remove-labels:
     allowed: [validation-passed, validation-failed, needs-info]
 
 jobs:
-  conclusion:
-    pre-steps:
+  mark_submission_passed:
+    needs: [safe_outputs]
+    if: ${{ needs.safe_outputs.result == 'success' && needs.safe_outputs.outputs.created_pr_number != '' }}
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
       - name: Mark bundle submission passed after PR creation
-        if: needs.safe_outputs.result == 'success' && needs.safe_outputs.outputs.created_pr_number != ''
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
@@ -96,14 +102,12 @@ installs. Never register a submitted companion catalog automatically.
 
 ## Label Responsibilities
 
-Applying the outcome labels is your responsibility, not a recommendation for a
-maintainer. Use the `add_labels` safe output on source issue
+Use the `add_labels` safe output to report failed validation on source issue
 #${{ github.event.issue.number }}, with plain strings in its `labels` array.
 Never emit label objects with `suggest: true` or suggestion-only output.
-For a Passed outcome, emit `labels: ["validation-passed"]`; for a Failed
-outcome, emit `labels: ["validation-failed"]`. Follow the outcome rules below
-for timing, stale-label removal, and Blocked validation; this requirement does
-not turn environment blockers into submission failures.
+For a Failed outcome, emit `labels: ["validation-failed"]`. Follow the outcome
+rules below for stale-label removal and Blocked validation. The
+`mark_submission_passed` job handles labels for a Passed outcome.
 
 ## Triggering Conditions
 
@@ -325,10 +329,9 @@ If there are no environment blockers and a completed check found a submission de
 #### Passed
 
 If there are no environment blockers and every required check completed and passed:
-remove `validation-failed` and `needs-info`, add `validation-passed`, and continue.
-After successful PR creation, the `conclusion` job also applies these
-issue labels independently of the agent. It does not run when no PR was created
-or safe-output processing failed.
+continue to the catalog update and draft PR. After safe-output processing
+succeeds and creates a PR, the `mark_submission_passed` job removes
+`validation-failed` and `needs-info` and adds `validation-passed`.
 
 ## Step 3 - Determine Add or Update
 
