@@ -1,5 +1,6 @@
 ---
 description: "Process community workflow step submissions - validate metadata and propose catalog updates"
+model-routing: false
 
 on:
   issues:
@@ -49,6 +50,7 @@ steps:
 safe-outputs:
   noop:
     report-as-issue: false
+    max: 1
   threat-detection:
     continue-on-error: false
   create-pull-request:
@@ -74,10 +76,14 @@ safe-outputs:
     allowed: [validation-passed, validation-failed, needs-info]
 
 jobs:
-  conclusion:
-    pre-steps:
+  mark_submission_passed:
+    needs: [safe_outputs]
+    if: ${{ needs.safe_outputs.result == 'success' && needs.safe_outputs.outputs.created_pr_number != '' }}
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
       - name: Mark step submission passed after PR creation
-        if: needs.safe_outputs.result == 'success' && needs.safe_outputs.outputs.created_pr_number != ''
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
@@ -406,9 +412,9 @@ Remove `validation-passed`, add `validation-failed`, and add `needs-info` when
 author input is needed. Stop without edits or a PR.
 
 **Passed:** All required checks completed successfully. Continue to the catalog
-update and draft PR. Do not add `validation-passed` before PR publication;
-the conclusion job applies it and removes stale failure/info labels only after
-successful safe-output processing and creation of a PR.
+update and draft PR. After safe-output processing succeeds and creates a PR,
+the `mark_submission_passed` job removes `validation-failed` and `needs-info`
+and adds `validation-passed`.
 
 ## 4. Update catalog and documentation
 

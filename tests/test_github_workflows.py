@@ -75,6 +75,7 @@ COMMUNITY_SUBMISSION_WORKFLOWS = (
         "Edit only `workflows/step-catalog.community.json`",
     ),
 )
+COMMUNITY_PR_LABEL_KINDS = ("bundle", "workflow-step")
 REPOSITORY_OWNED_DRAFT_PR_EXEMPTION = (
     "This repository-owned gh-aw maintenance workflow does not perform the contributor "
     "open-PR count check or request confirmation. After successful validation and "
@@ -165,33 +166,46 @@ def _safe_output_config(compiled: dict) -> dict:
     return json.loads(step["env"]["GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG"])
 
 
-def _bundle_success_label_step(kind="bundle") -> dict:
-    _, _, source, _ = _agentic_workflow(f"add-community-{kind}")
-    return _workflow_step(
-        source["jobs"]["conclusion"]["pre-steps"],
-        f"Mark {'bundle' if kind == 'bundle' else 'step'} submission passed after PR creation",
-    )
+def _assert_submission_prompt(name, compiled_text, compiled):
+    source_path = f".github/workflows/{name}.md"
+    if name.removeprefix("add-community-") in COMMUNITY_PR_LABEL_KINDS:
+        step = _workflow_step(
+            compiled["jobs"]["activation"]["steps"], "Create prompt with built-in context"
+        )
+        config = json.loads(step["env"]["GH_AW_PROMPT_CONFIG"])
+        assert {"author_file": source_path} in config["items"]
+    else:
+        assert f"{{{{#runtime-import {source_path}}}}}" in compiled_text
 
 
-def test_bundle_success_labels_run_after_successful_pr_publication():
-    _, _, _, compiled = _agentic_workflow("add-community-bundle")
-    step = _bundle_success_label_step()
-    conclusion = compiled["jobs"]["conclusion"]
-    assert "safe_outputs" in conclusion["needs"]
-    assert conclusion["permissions"]["issues"] == "write"
-    assert step["if"] == (
+@pytest.mark.parametrize("kind", COMMUNITY_PR_LABEL_KINDS)
+def test_community_success_labels_run_after_successful_pr_publication(kind):
+    _, _, source, compiled = _agentic_workflow(f"add-community-{kind}")
+    authored = source["jobs"]["mark_submission_passed"]
+    job = compiled["jobs"]["mark_submission_passed"]
+    assert "safe_outputs" in job["needs"]
+    assert job["permissions"] == authored["permissions"] == {"issues": "write"}
+    assert (
         "needs.safe_outputs.result == 'success' && "
         "needs.safe_outputs.outputs.created_pr_number != ''"
-    )
-    assert _workflow_step(conclusion["steps"], step["name"]) == step
+    ) in job["if"]
+    step, = authored["steps"]
+    assert _workflow_step(job["steps"], step["name"]) == step
+    assert "validation-passed" not in source["safe-outputs"]["add-labels"]["allowed"]
+    assert "validation-passed" not in _safe_output_config(compiled)["add_labels"]["allowed"]
     assert compiled["jobs"]["safe_outputs"]["outputs"]["created_pr_number"] == (
         "${{ steps.process_safe_outputs.outputs.created_pr_number }}"
     )
     assert compiled["jobs"]["agent"]["permissions"]["issues"] == "read"
 
 
-def _run_bundle_success_labels(result, pr_number, labels, fail_api="", kind="bundle"):
-    step = _bundle_success_label_step(kind)
+def _run_community_success_labels(
+    result, pr_number, labels, fail_api="", kind="bundle", detection_passed=True
+):
+    _, _, source, compiled = _agentic_workflow(f"add-community-{kind}")
+    job = compiled["jobs"]["mark_submission_passed"]
+    condition = job["if"].removeprefix("${{").removesuffix("}}").strip()
+    step = _workflow_step(job["steps"], source["jobs"]["mark_submission_passed"]["steps"][0]["name"])
     harness = r"""
 const fs = require('node:fs');
 const input = JSON.parse(fs.readFileSync(0, 'utf8'));
@@ -210,7 +224,10 @@ const github = {
   }},
   paginate: async (api, args) => { record(api, args); return [...labels].map(name => ({name})); }
 };
-const needs = {safe_outputs: {result: input.result, outputs: {created_pr_number: input.pr_number}}};
+const needs = {
+  detection: {result: 'success', outputs: {detection_success: String(input.detection_passed)}},
+  safe_outputs: {result: input.result, outputs: {created_pr_number: input.pr_number}}
+};
 const shouldRun = new Function('needs', `return ${input.condition}`)(needs);
 (async () => {
   let error = null;
@@ -226,8 +243,9 @@ const shouldRun = new Function('needs', `return ${input.condition}`)(needs);
     completed = subprocess.run(
         ["node", "-e", harness],
         input=json.dumps({
-            "condition": step["if"], "script": step["with"]["script"],
+            "condition": condition, "script": step["with"]["script"],
             "result": result, "pr_number": pr_number, "labels": labels, "fail_api": fail_api,
+            "detection_passed": detection_passed,
         }),
         capture_output=True, text=True, check=True,
     )
@@ -235,15 +253,15 @@ const shouldRun = new Function('needs', `return ${input.condition}`)(needs);
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node not available")
-@pytest.mark.parametrize("kind", ["bundle", "workflow-step"])
+@pytest.mark.parametrize("kind", COMMUNITY_PR_LABEL_KINDS)
 @pytest.mark.parametrize("labels", [
     ["bundle-submission", "validation-failed"],
     ["bundle-submission", "validation-failed", "needs-info", "triaged"],
     ["bundle-submission", "validation-passed"],
 ])
-def test_bundle_success_labels_correct_omitted_agent_updates(labels, kind):
+def test_community_success_labels_update_source_issue(labels, kind):
     labels = [f"{kind}-submission" if label == "bundle-submission" else label for label in labels]
-    result = _run_bundle_success_labels("success", "37", labels, kind=kind)
+    result = _run_community_success_labels("success", "37", labels, kind=kind)
     assert result["error"] is None
     assert result["labels"] == sorted(
         (set(labels) - {"validation-failed", "needs-info"}) | {"validation-passed"}
@@ -257,22 +275,30 @@ def test_bundle_success_labels_correct_omitted_agent_updates(labels, kind):
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node not available")
-@pytest.mark.parametrize("kind", ["bundle", "workflow-step"])
+@pytest.mark.parametrize("kind", COMMUNITY_PR_LABEL_KINDS)
 @pytest.mark.parametrize(("status", "pr_number"), [
     ("success", ""), ("failure", ""), ("failure", "37"),
     ("cancelled", "37"), ("skipped", ""),
 ])
-def test_bundle_success_labels_do_not_run_without_successful_publication(status, pr_number, kind):
+def test_community_success_labels_do_not_run_without_successful_publication(status, pr_number, kind):
     labels = [f"{kind}-submission", "validation-failed"]
-    result = _run_bundle_success_labels(status, pr_number, labels, kind=kind)
+    result = _run_community_success_labels(status, pr_number, labels, kind=kind)
     assert result == {"labels": sorted(labels), "calls": [], "error": None}
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node not available")
-@pytest.mark.parametrize("kind", ["bundle", "workflow-step"])
+@pytest.mark.parametrize("kind", COMMUNITY_PR_LABEL_KINDS)
+def test_community_success_labels_do_not_run_when_detection_blocks(kind):
+    labels = [f"{kind}-submission", "validation-failed"]
+    result = _run_community_success_labels("success", "37", labels, kind=kind, detection_passed=False)
+    assert result == {"labels": sorted(labels), "calls": [], "error": None}
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not available")
+@pytest.mark.parametrize("kind", COMMUNITY_PR_LABEL_KINDS)
 @pytest.mark.parametrize("fail_api", ["listLabelsOnIssue", "removeLabel", "addLabels"])
-def test_bundle_success_labels_surface_api_errors(fail_api, kind):
-    result = _run_bundle_success_labels(
+def test_community_success_labels_surface_api_errors(fail_api, kind):
+    result = _run_community_success_labels(
         "success", "37", [f"{kind}-submission", "validation-failed"], fail_api, kind
     )
     assert result["error"] == f"API failure: {fail_api}"
@@ -296,17 +322,17 @@ def test_agentic_workflow_labels_are_applied_not_suggested(name):
     responsibilities = " ".join(
         source_text.split("## Label Responsibilities\n", 1)[1].split("\n## ", 1)[0].split()
     )
-    assert "Applying the outcome labels is your responsibility" in responsibilities
-    assert (
-        "Use the `add_labels` safe output on source issue "
-        "#${{ github.event.issue.number }}"
-    ) in responsibilities
+    assert "Use the `add_labels` safe output" in responsibilities
+    assert "on source issue #${{ github.event.issue.number }}" in responsibilities
     assert "with plain strings in its `labels` array" in responsibilities
     assert (
         "Never emit label objects with `suggest: true` or suggestion-only output."
     ) in responsibilities
-    assert f"{{{{#runtime-import .github/workflows/{name}.md}}}}" in compiled_text
-    if name.startswith("add-community-"):
+    _assert_submission_prompt(name, compiled_text, compiled)
+    if name == "add-community-bundle":
+        assert 'For a Failed outcome, emit `labels: ["validation-failed"]`' in responsibilities
+        assert "`mark_submission_passed` job handles labels for a Passed outcome" in responsibilities
+    elif name.startswith("add-community-"):
         assert 'For a Passed outcome, emit `labels: ["validation-passed"]`' in responsibilities
         assert 'for a Failed outcome, emit `labels: ["validation-failed"]`' in responsibilities
         assert (
@@ -730,8 +756,9 @@ def test_community_submission_title_mismatch_reports_stop(kind):
 def test_community_upgrade_uses_established_runtime_defaults(kind):
     _, compiled_text, source, compiled = _agentic_workflow(f"add-community-{kind}")
     metadata = _gh_aw_metadata(compiled_text)
-    assert metadata["compiler_version"] == "v0.88.7"
-    assert metadata["engine_versions"] == {"copilot": "1.0.80"}
+    new_compiler = kind in COMMUNITY_PR_LABEL_KINDS
+    assert metadata["compiler_version"] == ("v1.4.9" if new_compiler else "v0.88.7")
+    assert metadata["engine_versions"] == {"copilot": "1.0.115" if new_compiler else "1.0.80"}
     assert metadata["strict"] is True
     assert set(source["engine"]) == {"id", "args"}
     assert source["engine"]["id"] == "copilot"
@@ -743,27 +770,34 @@ def test_community_upgrade_uses_established_runtime_defaults(kind):
         "${{ vars.GH_AW_MODEL_AGENT_COPILOT || "
         "vars.GH_AW_DEFAULT_MODEL_COPILOT || 'auto' }}"
     )
-    assert info["GH_AW_INFO_AWF_VERSION"] == "v0.28.14"
+    awf_version = "0.29.28" if new_compiler else "0.28.14"
+    assert info["GH_AW_INFO_AWF_VERSION"] == f"v{awf_version}"
+    if new_compiler:
+        assert source["model-routing"] is False
+        assert json.loads(info["GH_AW_INFO_MODEL_CONFIG"])["routing"] == {"enabled": False}
     manifest_prefix = "# gh-aw-manifest: "
     manifest = json.loads(compiled_text.splitlines()[1].removeprefix(manifest_prefix))
-    assert {container["image"] for container in manifest["containers"]} == {
-        "ghcr.io/github/gh-aw-firewall/agent:0.28.14",
-        "ghcr.io/github/gh-aw-firewall/api-proxy:0.28.14",
-        "ghcr.io/github/gh-aw-firewall/squid:0.28.14",
-        "ghcr.io/github/gh-aw-mcpg:v0.4.18",
+    mcpg_version = "v0.5.20" if new_compiler else "v0.4.18"
+    github_mcp_version = "v2.3.0" if new_compiler else "v1.11.0"
+    assert {c["image"].split("@", 1)[0] for c in manifest["containers"]} == {
+        *(f"ghcr.io/github/gh-aw-firewall/{component}:{awf_version}" for component in ("agent", "api-proxy", "squid")),
+        f"ghcr.io/github/gh-aw-mcpg:{mcpg_version}",
         "ghcr.io/github/gh-aw-node",
-        "ghcr.io/github/github-mcp-server:v1.11.0",
+        f"ghcr.io/github/github-mcp-server:{github_mcp_version}",
     }
     for container in manifest["containers"]:
         assert re.fullmatch(r"sha256:[0-9a-f]{64}", container["digest"])
         assert container["pinned_image"] == (
-            f"{container['image']}@{container['digest']}"
+            f"{container['image'].split('@', 1)[0]}@{container['digest']}"
         )
     refs = {match.group("ref") for match in USES_RE.finditer(compiled_text)}
     assert refs
     assert all(PINNED_SHA_RE.search(ref) for ref in refs)
+    setup_sha = "8ba78ffd7b7cacc9d571b7e78826677ffc252dfc" if new_compiler else (
+        "5e508589e03a7757a7e05b26e834292f5445bfb6"
+    )
     assert {ref for ref in refs if ref.startswith("github/gh-aw-actions/")} == {
-        "github/gh-aw-actions/setup@5e508589e03a7757a7e05b26e834292f5445bfb6"
+        f"github/gh-aw-actions/setup@{setup_sha}"
     }
 
 
@@ -800,7 +834,10 @@ def test_community_upgrade_preserves_activation_and_permission_guards(kind):
 
     agent = compiled["jobs"]["agent"]
     assert agent["needs"] == "activation"
-    assert agent["if"] == "needs.activation.outputs.daily_ai_credits_exceeded != 'true'"
+    credits_guard = "needs.activation.outputs.daily_ai_credits_exceeded != 'true'"
+    if kind in COMMUNITY_PR_LABEL_KINDS:
+        credits_guard += " && needs.activation.outputs.daily_ai_credits_guardrail_status != 'quota_blocked'"
+    assert agent["if"].strip() == credits_guard
     assert compiled["permissions"] == {}
     assert source["permissions"] == agent["permissions"] == {
         "contents": "read", "issues": "read"
@@ -809,16 +846,18 @@ def test_community_upgrade_preserves_activation_and_permission_guards(kind):
         "toolsets": ["issues", "repos"], "min-integrity": "none"
     }
     assert source["checkout"] == {"fetch-depth": 0}
-    assert _workflow_step(agent["steps"], "Checkout repository")["with"] == {
+    checkout_step = next(step for step in agent["steps"] if step.get("uses", "").startswith("actions/checkout@"))
+    assert checkout_step["with"] == {
         "persist-credentials": False, "fetch-depth": 0
     }
     output_permissions = {
         "contents": "write", "issues": "write", "pull-requests": "write"
     }
     assert compiled["jobs"]["safe_outputs"]["permissions"] == output_permissions
-    assert compiled["jobs"]["conclusion"]["permissions"] == {
-        **output_permissions, "actions": "read"
-    }
+    conclusion_permissions = {**output_permissions, "actions": "read"}
+    if kind in COMMUNITY_PR_LABEL_KINDS:
+        conclusion_permissions.update({"checks": "read", "id-token": "write"})
+    assert compiled["jobs"]["conclusion"]["permissions"] == conclusion_permissions
 
 
 @pytest.mark.parametrize(
@@ -832,16 +871,16 @@ def test_community_upgrade_preserves_scoped_draft_pr_contract(
     )
     assert instruction in source_text
     assert REPOSITORY_OWNED_DRAFT_PR_EXEMPTION in " ".join(source_text.split())
-    assert (
-        f"{{{{#runtime-import .github/workflows/add-community-{kind}.md}}}}"
-        in compiled_text
-    )
+    _assert_submission_prompt(f"add-community-{kind}", compiled_text, compiled)
     outputs = _safe_output_config(compiled)
     expected_outputs = {
         "add_comment", "add_labels", "create_pull_request", "noop",
         "create_report_incomplete_issue", "missing_data", "missing_tool",
         "report_incomplete", "remove_labels",
     }
+    if kind in COMMUNITY_PR_LABEL_KINDS:
+        expected_outputs -= {"missing_data", "missing_tool"}
+        expected_outputs |= {"report_missing_data", "report_missing_tool"}
     expected_source_outputs = {
         "add-comment", "add-labels", "create-pull-request", "noop",
         "threat-detection", "remove-labels",
@@ -859,7 +898,7 @@ def test_community_upgrade_preserves_scoped_draft_pr_contract(
     expected_labels = {
         "allowed": (
             [label, "validation-failed", "needs-info"]
-            if kind == "workflow-step"
+            if kind in COMMUNITY_PR_LABEL_KINDS
             else [label, "validation-passed", "validation-failed", "needs-info"]
         ),
         "max": 3,
@@ -868,7 +907,10 @@ def test_community_upgrade_preserves_scoped_draft_pr_contract(
     assert source["safe-outputs"]["add-labels"] == {
         **expected_labels, "issue-intent": False
     }
-    assert source["safe-outputs"]["noop"] == {"report-as-issue": False}
+    expected_noop = {"report-as-issue": False}
+    if kind in COMMUNITY_PR_LABEL_KINDS:
+        expected_noop["max"] = 1
+    assert source["safe-outputs"]["noop"] == expected_noop
     assert outputs["noop"] == {"max": 1, "report-as-issue": "false"}
     assert source["safe-outputs"]["create-pull-request"] == {
         "title-prefix": f"[{kind}] ",
@@ -1101,6 +1143,8 @@ def test_community_archive_permission_failures_are_not_submission_failures(kind)
         assert "add the `validation-passed`" in source_text.split(
             "\n## Step 6", 1
         )[1]
+    elif kind == "bundle":
+        assert "After safe-output processing succeeds and creates a PR" in " ".join(passed.split())
     else:
         assert re.search(
             r"remove `validation-failed`.*add (?:the )?`validation-passed`",
@@ -1357,27 +1401,51 @@ def test_community_submission_threat_detection_is_fail_closed():
         }
         execution = _workflow_step(detection["steps"], "Execute threat detection with AWF")
         assert execution["id"] == "detection_agentic_execution"
-        assert execution["if"] == (
-            "always() && steps.detection_guard.outputs.run_detection == 'true'"
-        )
+        execution_guard = "always() && steps.detection_guard.outputs.run_detection == 'true'"
+        if workflow in COMMUNITY_PR_LABEL_KINDS:
+            for step in (
+                "detection_checkout_credentials", "detection_prepare",
+                "detection_staging_reset", "detection_awf_install",
+            ):
+                execution_guard += f" && steps.{step}.outcome == 'success'"
+        assert execution["if"] == execution_guard
         assert execution["env"]["GH_AW_DETECTION_CONTINUE_ON_ERROR"] == "false"
         conclusion = _workflow_step(detection["steps"], "Conclude threat detection")
         assert conclusion["id"] == "detection_conclusion"
-        assert conclusion["if"] == "always()"
         assert not conclusion.get("continue-on-error", False)
-        assert conclusion["env"] == {
+        conclusion_env = {
             "RUN_DETECTION": "${{ steps.detection_guard.outputs.run_detection }}",
             "DETECTION_AGENTIC_EXECUTION_OUTCOME": (
                 "${{ steps.detection_agentic_execution.outcome }}"
             ),
             "GH_AW_DETECTION_CONTINUE_ON_ERROR": "false",
         }
+        if workflow in COMMUNITY_PR_LABEL_KINDS:
+            assert "steps.detection_guard.outputs.run_detection == 'false'" in conclusion["if"]
+            assert "steps.detection_guard.outputs.run_detection == 'true'" in conclusion["if"]
+            for step in (
+                "detection_checkout_credentials", "detection_prepare",
+                "redact_detection_logs", "redact_detection_artifacts",
+            ):
+                assert f"steps.{step}.outcome == 'success'" in conclusion["if"]
+            conclusion_env.update({
+                "DETECTION_VALIDATION_OUTCOME": "${{ steps.validate_detection_results.outcome }}",
+                "DETECTION_RESET_OUTCOME": "${{ steps.detection_staging_reset.outcome }}",
+                "AWF_INSTALL_OUTCOME": "${{ steps.detection_awf_install.outcome }}",
+            })
+        else:
+            assert conclusion["if"] == "always()"
+        assert conclusion["env"] == conclusion_env
         assert conclusion["run"].strip() == (
             'bash "${RUNNER_TEMP}/gh-aw/actions/conclude_threat_detection.sh" '
             "/tmp/gh-aw/threat-detection/detection_result.json"
         )
+        setup_sha = (
+            "8ba78ffd7b7cacc9d571b7e78826677ffc252dfc" if workflow in COMMUNITY_PR_LABEL_KINDS
+            else "5e508589e03a7757a7e05b26e834292f5445bfb6"
+        )
         assert _workflow_step(detection["steps"], "Setup Scripts")["uses"] == (
-            "github/gh-aw-actions/setup@5e508589e03a7757a7e05b26e834292f5445bfb6"
+            f"github/gh-aw-actions/setup@{setup_sha}"
         )
         assert jobs["safe_outputs"]["needs"] == ["activation", "agent", "detection"]
         assert jobs["safe_outputs"]["if"] == (
